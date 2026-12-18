@@ -75,6 +75,8 @@ def main() -> None:
     ap.add_argument("--modes", type=int, default=24)
     ap.add_argument("--modes2", type=int, default=0)
     ap.add_argument("--padding", type=int, default=4)
+    ap.add_argument("--padding_mode", choices=("zero", "learned"), default="zero", help="FNO outflow padding.")
+    ap.add_argument("--outflow_ctx_width", type=int, default=14, help="Learned-padding context width; matches LGNO with mr_kernel=7.")
     ap.add_argument("--kernel_size", type=int, default=7)
     ap.add_argument("--bc", type=str, default="auto", choices=("auto", "periodic", "outflow"))
     ap.add_argument("--zero_mean_rhs", action="store_true")
@@ -92,6 +94,8 @@ def main() -> None:
     ap.add_argument("--no_compile", action="store_true")
     ap.add_argument("--compile_mode", type=str, default="auto", choices=("auto", "default", "reduce-overhead", "max-autotune"))
     args = ap.parse_args()
+    if args.padding_mode == "learned" and args.backbone != "fno":
+        ap.error("--padding_mode learned requires --backbone fno")
 
     device = torch.device(args.device)
     configure_runtime(device, allow_tf32=args.allow_tf32)
@@ -136,6 +140,8 @@ def main() -> None:
     n_params = count_params(model)
     model = maybe_torch_compile(model, device, no_compile=args.no_compile, compile_mode=args.compile_mode, fullgraph=False)
     print(f"[model] {kind}, params={n_params:,}")
+    if args.backbone == "fno":
+        print(f"[padding] mode={args.padding_mode}, width={args.padding}, ctx_width={args.outflow_ctx_width}")
 
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs)

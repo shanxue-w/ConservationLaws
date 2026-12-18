@@ -99,18 +99,37 @@ def save_metric_curves_pdf(
     *,
     metric_label: str,
     filename: str,
+    yscale: str = "log",
 ) -> None:
-    if times.size <= 1:
+    time_mask = times > 0 if yscale == "log" else np.ones(times.shape, dtype=bool)
+    if not np.any(time_mask):
         return
-    times_plot = times[1:]
+    times_plot = times[time_mask]
     ylabel = r"Relative $L^\infty$ error" if "linf" in metric_label.lower() else r"Relative $L^1$ error"
     fig, ax = plt.subplots(figsize=(6, 4))
+    ax.set_yscale(yscale)
     for model_name, values in series.items():
-        mean = values.mean(axis=0)[1:]
-        std = values.std(axis=0)[1:]
-        ax.plot(times_plot, mean, label=display_model_name(model_name))
-        ax.fill_between(times_plot, mean - std, mean + std, alpha=0.15)
-    ax.set_yscale("log")
+        mean = values.mean(axis=0)[time_mask]
+        # Population std across trajectories, matching test-mode statistics.
+        std = values.std(axis=0, ddof=0)[time_mask]
+        mean_plot = np.where(mean > 0, mean, np.nan) if yscale == "log" else mean
+        (line,) = ax.plot(
+            times_plot,
+            mean_plot,
+            label=display_model_name(model_name),
+            color=final_solution_color(model_name),
+        )
+        ax.fill_between(
+            times_plot,
+            mean - std,
+            mean + std,
+            where=mean > 0 if yscale == "log" else None,
+            color=line.get_color(),
+            alpha=0.2,
+        )
+    ax.set_xlim(left=float(times_plot[0]))
+    if yscale == "linear":
+        ax.set_ylim(bottom=0.0)
     ax.set_xlabel("t", fontsize=14)
     ax.set_ylabel(ylabel, fontsize=14)
     ax.legend(loc="best")
@@ -204,6 +223,11 @@ def save_scalar_rollout_visuals(
     fig.savefig(os.path.join(outdir, f"final_error{suffix}.pdf"), bbox_inches="tight")
     plt.close(fig)
 
+    xt_error_vmax = max(
+        (float(np.abs(pred_traj - ref_traj).max()) for pred_traj in pred_trajs.values()),
+        default=0.0,
+    )
+    xt_error_vmax = max(xt_error_vmax, 1e-12)
     for name, pred_traj in pred_trajs.items():
         xt_err = np.abs(pred_traj - ref_traj)
         save_scalar_xt_pdf(
@@ -222,7 +246,7 @@ def save_scalar_rollout_visuals(
             path=os.path.join(outdir, f"xt_error_{name}{suffix}.pdf"),
             cmap=XT_CMAP,
             vmin=0.0,
-            vmax=max(float(xt_err.max()), 1e-12),
+            vmax=xt_error_vmax,
         )
 
 
@@ -310,13 +334,15 @@ def main():
     ap.add_argument("--c", type=float, default=None, help="advection speed; default from ckpt or dataset meta")
     ap.add_argument("--cfl", type=float, default=0.4)
     ap.add_argument("--data_dir", type=str, default="dataset")
-    ap.add_argument("--n_samples", type=int, default=1)
+    ap.add_argument("--n_samples", type=int, default=1, help="number of random rollout trajectories for mean +/- std")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--no_compile", action="store_true")
     ap.add_argument("--outdir", type=str, default="eval_pureconvection_hybrid_out")
     ap.add_argument("--plot_one", action="store_true")
     args = ap.parse_args()
+    if args.eval_mode in ("rollout", "both") and args.n_samples < 1:
+        ap.error("--n_samples must be at least 1 for rollout evaluation")
 
     os.makedirs(args.outdir, exist_ok=True)
     device = torch.device(args.device)
@@ -457,12 +483,17 @@ def main():
         rollout_summary_path, rollout_curves_path = save_rollout_reports(args.outdir, times, rollout_metrics)
 
         l1_series = {"hybrid": l1_model}
-        linf_series = {"hybrid": linf_model}
-        if l1_fno is not None and linf_fno is not None:
+        if l1_fno is not None:
             l1_series["fno"] = l1_fno
-            linf_series["fno"] = linf_fno
         save_metric_curves_pdf(args.outdir, times, l1_series, metric_label="rel L1", filename="relL1_vs_time.pdf")
-        save_metric_curves_pdf(args.outdir, times, linf_series, metric_label="rel Linf", filename="relLinf_vs_time.pdf")
+        save_metric_curves_pdf(
+            args.outdir,
+            times,
+            l1_series,
+            metric_label="rel L1",
+            filename="relL1_vs_time_linear.pdf",
+            yscale="linear",
+        )
 
         if one_pack is not None:
             tt, ref_traj, pred_traj = one_pack[0], one_pack[1], one_pack[2]

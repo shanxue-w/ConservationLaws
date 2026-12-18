@@ -377,6 +377,8 @@ def build_baseline_model_from_args(args: dict) -> PositivePrimitiveDtStep2d:
             out_channels=4,
             bc=bc,
             padding=int(args.get("padding", args.get("spectral_pad", 4))),
+            padding_mode=str(args.get("padding_mode", "zero")),
+            outflow_ctx_width=int(args.get("outflow_ctx_width", 14)),
             zero_mean_rhs=bool(args.get("zero_mean_rhs", bc == "periodic")),
         )
     return PositivePrimitiveDtStep2d(

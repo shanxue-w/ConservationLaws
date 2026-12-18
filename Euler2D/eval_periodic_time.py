@@ -16,9 +16,7 @@ import os
 import sys
 import time
 
-# ``dataset.data_periodic`` imports the external ``clop.solver`` WENO backend,
-# whose Numba kernels use ``cache=True``.  In this workspace that backend lives
-# outside the current repo, so give Numba an explicit writable cache locator.
+# Ensure writable cache locations for Numba (conslaw.solver) and Matplotlib.
 os.environ.setdefault("NUMBA_CACHE_DIR", os.path.join("/tmp", "numba_cache"))
 os.environ.setdefault("MPLCONFIGDIR", os.path.join("/tmp", "matplotlib"))
 
@@ -647,11 +645,14 @@ def save_contour_comparison_panel(
     *,
     key: str,
     levels: int = 18,
+    limits: tuple[float, float] | None = None,
 ) -> None:
     names = list(fields_by_model.keys())
     if not names:
         return
-    contour_levels = contour_levels_from_limit(merged_field_limit(fields_by_model, key), levels)
+    if limits is None:
+        limits = merged_field_limit(fields_by_model, key)
+    contour_levels = contour_levels_from_limit(limits, levels)
     if contour_levels is None:
         return
     fig, axes = plt.subplots(1, len(names), figsize=(4.2 * len(names), 3.8), squeeze=False)

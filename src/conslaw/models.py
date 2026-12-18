@@ -12,7 +12,7 @@ Boundary conventions
 
 Tensor layouts
 --------------
-* 1D: ``(B, N, C)`` — batch, cells, channels.
+* 1D: ``(B, N, C)`` - batch, cells, channels.
 * 2D: ``(B, Ny, Nx, C)``.
 
 Dt-step modules (``*DtStep*``) follow ``u^{n+1} = u^n + dt * rhs(u)`` with optional
@@ -62,7 +62,7 @@ def maybe_torch_compile(
 
 
 def zero_mean_q(tilde_q: torch.Tensor) -> torch.Tensor:
-    """``tilde_q`` (B, N, C) → zero spatial mean per batch and channel."""
+    """``tilde_q`` (B, N, C) -> zero spatial mean per batch and channel."""
     return tilde_q - tilde_q.mean(dim=1, keepdim=True)
 
 
@@ -138,7 +138,7 @@ def _broadcast_dt_1d(dt: torch.Tensor, u: torch.Tensor) -> torch.Tensor:
 
 
 # ---------------------------------------------------------------------------
-# Spectral convs (real/imag weights) — shared by FNO and hybrid
+# Spectral convs (real/imag weights) - shared by FNO and hybrid
 # ---------------------------------------------------------------------------
 #
 # Same mathematics as a complex weight matrix on low Fourier modes, but parameters are
@@ -247,6 +247,69 @@ class RealSpectralConv2d(nn.Module):
         sl2 = x_ft[:, :, -m1:, :m2]
         out_ft[:, :, -m1:, :m2] = _cmpl_block(sl2, self.weights2_r, self.weights2_i)
         y = torch.fft.irfftn(out_ft, s=(H, W), dim=(-2, -1))
+        if pad > 0:
+            y = y[..., pad:-pad, pad:-pad]
+        return y
+
+
+def _mode_major(w: torch.Tensor) -> torch.Tensor:
+    """Same values and shape ``(i, o, m1, m2)``, stored in memory as ``(m1, m2, i, o)``."""
+    return w.permute(2, 3, 0, 1).contiguous().permute(2, 3, 0, 1)
+
+
+class RealSpectralConv2dModeMajor(nn.Module):
+    """
+    Drop-in for :class:`RealSpectralConv2d`: same parameters, init, state-dict keys and
+    shapes, and the same map up to rounding, with fewer copies per call.
+
+    * Weights are stored mode-major, so each mode's ``(i, o)`` matrix is contiguous and
+      the channel mixing is a batched matmul on views. ``RealSpectralConv2d``'s einsum
+      re-lays out all four weight tensors on every call. Loading a state dict keeps
+      this layout; any other layout is still correct, only slower.
+    * Real and imaginary rows share one matmul per weight tensor.
+    * Only the retained ``ky`` columns are transformed along ``H``, and the inverse
+      ``H`` transform runs on those columns before the zero-padded ``irfft`` along ``W``.
+    """
+
+    def __init__(self, in_channels: int, out_channels: int, modes1: int, modes2: int, *, pad: int = 0):
+        super().__init__()
+        self.in_channels = in_channels
+        self.out_channels = out_channels
+        self.modes1 = modes1
+        self.modes2 = modes2
+        self.pad = int(pad)
+        scale = 1.0 / (in_channels * out_channels)
+        shp = (in_channels, out_channels, modes1, modes2)
+        self.weights1_r = nn.Parameter(_mode_major(scale * torch.randn(*shp)))
+        self.weights1_i = nn.Parameter(_mode_major(scale * torch.randn(*shp)))
+        self.weights2_r = nn.Parameter(_mode_major(scale * torch.randn(*shp)))
+        self.weights2_i = nn.Parameter(_mode_major(scale * torch.randn(*shp)))
+
+    @staticmethod
+    def _mix(xs: torch.Tensor, wr: torch.Tensor, wi: torch.Tensor) -> torch.Tensor:
+        """``(B, i, m1, m2)`` complex modes times ``(i, o, m1, m2)`` weights -> ``(B, o, m1, m2)``."""
+        B, C, m1, m2 = xs.shape
+        x2 = torch.view_as_real(xs).permute(2, 3, 4, 0, 1).reshape(m1 * m2, 2 * B, C)
+        wr = wr[:, :, :m1, :m2].to(dtype=x2.dtype).permute(2, 3, 0, 1).reshape(m1 * m2, C, -1)
+        wi = wi[:, :, :m1, :m2].to(dtype=x2.dtype).permute(2, 3, 0, 1).reshape(m1 * m2, C, -1)
+        p = torch.bmm(x2, wr)
+        q = torch.bmm(x2, wi)
+        out = torch.complex(p[:, :B] - q[:, B:], q[:, :B] + p[:, B:])
+        return out.reshape(m1, m2, B, -1).permute(2, 3, 0, 1)
+
+    @dynamo.disable
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        pad = self.pad
+        if pad > 0:
+            x = F.pad(x, (pad, pad, pad, pad))
+        B, _, H, W = x.shape
+        m1 = min(self.modes1, H)
+        m2 = min(self.modes2, W // 2 + 1)
+        x_ft = torch.fft.fft(torch.fft.rfft(x, dim=-1)[..., :m2], dim=-2)
+        out_ft = x_ft.new_zeros(B, self.out_channels, H, m2)
+        out_ft[:, :, :m1] = self._mix(x_ft[:, :, :m1], self.weights1_r, self.weights1_i)
+        out_ft[:, :, -m1:] = self._mix(x_ft[:, :, -m1:], self.weights2_r, self.weights2_i)
+        y = torch.fft.irfft(torch.fft.ifft(out_ft, dim=-2), n=W, dim=-1)
         if pad > 0:
             y = y[..., pad:-pad, pad:-pad]
         return y
@@ -403,8 +466,8 @@ class FNOFluxBackbone1d(nn.Module):
 class FNO2d(nn.Module):
     """
     2D FNO. ``bc='periodic'`` uses four sin/cos features (clop-style).
-    ``bc='outflow'`` uses cell-centered ``(x, y)`` in ``[0, 1]`` and zero-pads the
-    lifted field before each spectral block.
+    ``bc='outflow'`` uses cell-centered ``(x, y)`` in ``[0, 1]`` and pads the
+    lifted field once before the spectral stack, using zeros or learned ghosts.
     """
 
     def __init__(
@@ -420,10 +483,16 @@ class FNO2d(nn.Module):
         *,
         in_channel: int | None = None,
         out_channel: int | None = None,
+        padding_mode: str = "zero",
+        outflow_ctx_width: int = 14,
     ):
         super().__init__()
         if bc not in ("periodic", "outflow"):
             raise ValueError("FNO2d.bc must be 'periodic' or 'outflow'.")
+        if padding_mode not in ("zero", "learned"):
+            raise ValueError("FNO2d.padding_mode must be 'zero' or 'learned'.")
+        if padding_mode == "learned" and (bc != "outflow" or padding <= 0):
+            raise ValueError("Learned FNO padding requires bc='outflow' and padding > 0.")
         self.modes1 = modes1
         self.modes2 = modes2
         self.width = width
@@ -431,6 +500,7 @@ class FNO2d(nn.Module):
         self.last_activation = last_activation
         self.bc = bc
         self.padding = int(padding)
+        self.padding_mode = padding_mode
         self.in_channel = channel if in_channel is None else in_channel
         self.out_channel = channel if out_channel is None else out_channel
 
@@ -442,6 +512,15 @@ class FNO2d(nn.Module):
         self.ws = nn.ModuleList([nn.Conv2d(width, width, kernel_size=1) for _ in range(layers)])
         self.fc1 = nn.Linear(width, 128)
         self.fc2 = nn.Linear(128, self.out_channel)
+        if padding_mode == "learned":
+            self.ghost_x = nn.ModuleDict({
+                side: _LearnedGhostPadX(width, self.padding, outflow_ctx_width, side=side)
+                for side in ("left", "right")
+            })
+            self.ghost_y = nn.ModuleDict({
+                side: _LearnedGhostPadY(width, self.padding, outflow_ctx_width, side=side)
+                for side in ("top", "bottom")
+            })
 
     @staticmethod
     def get_grid(shape: tuple[int, ...], device: torch.device, dtype: torch.dtype, bc: str) -> torch.Tensor:
@@ -475,7 +554,11 @@ class FNO2d(nn.Module):
         pad = 0
         if self.bc == "outflow" and self.padding > 0:
             pad = self.padding
-            x = F.pad(x, (pad, pad, pad, pad))
+            if self.padding_mode == "learned":
+                x = torch.cat([self.ghost_x["left"](x), x, self.ghost_x["right"](x)], dim=-1)
+                x = torch.cat([self.ghost_y["top"](x), x, self.ghost_y["bottom"](x)], dim=-2)
+            else:
+                x = F.pad(x, (pad, pad, pad, pad))
         for i in range(self.layers):
             x = self.convs[i](x) + self.ws[i](x)
             if i != self.layers - 1 or self.last_activation:
@@ -615,11 +698,11 @@ class PeriodicCNN2d(nn.Module):
 # Hybrid 1D (dual latent): backbone vs. conservative q-projection vs. step
 # ---------------------------------------------------------------------------
 #
-# ``HybridBackbone1d`` only maps state → features and raw ``tilde_q`` (learned flux
-# surrogate before conservation).  **How** ``tilde_q`` becomes a conservative ``q`` and
+# ``HybridBackbone1d`` only maps state -> features and raw ``tilde_q`` (learned flux
+# surrogate before conservation). How ``tilde_q`` becomes a conservative ``q`` and
 # how ``u^{n+1}`` is formed from ``u`` is delegated to ``QProjector1d`` subclasses and
-# optionally your own wrapper — so you can swap projection (periodic / outflow / custom)
-# or replace ``u - q`` with another integrator without rewriting the trunk.
+# optionally a custom wrapper, so projection (periodic / outflow / custom) or
+# integrator (``u - q``, etc.) can be swapped without rewriting the trunk.
 
 
 class _SpectralOp1d(nn.Module):
@@ -659,13 +742,28 @@ class _MRLocalOp1d(nn.Module):
         return out.transpose(1, 2)
 
 
+class _ProjectedMRLocalOp1d(nn.Module):
+    """Activated channel projection, the original local feature map, and lift."""
+
+    def __init__(self, width: int, local_width: int, kernel_size: int = 5, *, bc: str = "periodic"):
+        super().__init__()
+        self.project = nn.Sequential(nn.Linear(width, local_width), nn.SiLU())
+        self.local = _MRLocalOp1d(local_width, kernel_size=kernel_size, bc=bc)
+        self.lift = nn.Sequential(nn.Linear(local_width, width), nn.SiLU())
+
+    def forward(self, h: torch.Tensor) -> torch.Tensor:
+        h = self.project(h)
+        h = F.silu(self.local(h))
+        return self.lift(h)
+
+
 class HybridBackbone1d(nn.Module):
     """
     Spectral + MR-local + gated hybrid trunk only: ``u -> {tilde_q, h}``.
 
-    No conservation projection and no time step — compose with :class:`PeriodicZeroMeanQ1d`,
-    :class:`OutflowAffineLearnedQ1d`, or your own module, then apply any integrator
-    (e.g. ``u - q``, ``u + dt * rhs``, …).
+    No conservation projection and no time step; compose with :class:`PeriodicZeroMeanQ1d`,
+    :class:`OutflowAffineLearnedQ1d`, or a custom module, then apply an integrator
+    (e.g. ``u - q``, ``u + dt * rhs``, ...).
     """
 
     def __init__(
@@ -709,6 +807,58 @@ class HybridBackbone1d(nn.Module):
         for t in range(self.n_layers):
             g = F.silu(self.spec_ops[t](h))
             lfeat = F.silu(self.mr_local_ops[t](h))
+            gc = self.w_g[t](g.transpose(1, 2)).transpose(1, 2)
+            lc = self.w_l[t](lfeat.transpose(1, 2)).transpose(1, 2)
+            c = gc * lc
+            z = torch.cat([h, g, lfeat, c], dim=-1).transpose(1, 2)
+            h = h + self.mix[t](z).transpose(1, 2)
+        tilde_q = self.head(h.transpose(1, 2)).transpose(1, 2)
+        return {"tilde_q": tilde_q, "h": h}
+
+
+class HybridBackbone1dLocalWidth(HybridBackbone1d):
+    """Parallel 1D LGNO with an optional local-branch latent width.
+
+    Equal widths use the original architecture and state-dict keys exactly.
+    Unequal widths add SiLU-activated pointwise maps before and after the
+    original local feature map. The spectral branch and coupling keep ``width``.
+    """
+
+    def __init__(
+        self,
+        width: int = 64,
+        n_layers: int = 4,
+        modes: int = 16,
+        mr_kernel: int = 5,
+        n_cons: int = 1,
+        bc: str = "periodic",
+        spectral_pad: int = 4,
+        *,
+        local_width: int | None = None,
+    ):
+        if local_width is not None and (local_width <= 0 or int(local_width) != local_width):
+            raise ValueError("local_width must be a positive integer or None.")
+        super().__init__(
+            width=width, n_layers=n_layers, modes=modes, mr_kernel=mr_kernel,
+            n_cons=n_cons, bc=bc, spectral_pad=spectral_pad,
+        )
+        self.local_width = width if local_width is None else int(local_width)
+        if self.local_width != width:
+            self.mr_local_ops = nn.ModuleList([
+                _ProjectedMRLocalOp1d(width, self.local_width, kernel_size=mr_kernel, bc=bc)
+                for _ in range(n_layers)
+            ])
+
+    def forward(self, u: torch.Tensor) -> Dict[str, torch.Tensor]:
+        if self.local_width == self.width:
+            return super().forward(u)
+        if u.dim() != 3 or u.size(-1) != self.n_cons:
+            raise ValueError(f"Expected u (B, N, {self.n_cons}), got {tuple(u.shape)}")
+        h = F.silu(self.lift(u.transpose(1, 2)).transpose(1, 2))
+        for t in range(self.n_layers):
+            g = F.silu(self.spec_ops[t](h))
+            # The adapter already applies the local and lift activations.
+            lfeat = self.mr_local_ops[t](h)
             gc = self.w_g[t](g.transpose(1, 2)).transpose(1, 2)
             lc = self.w_l[t](lfeat.transpose(1, 2)).transpose(1, 2)
             c = gc * lc
@@ -1056,9 +1206,10 @@ class _MRLocalOp2dOutflow(nn.Module):
         return out.permute(0, 2, 3, 1).contiguous()
 
 class HybridBackbone2d(nn.Module):
+    """Map the input state to raw RHS predictions and hidden features.
+
+    Boundary projection and time integration are handled separately.
     """
-    Hybrid trunk only: `u -> {"tilde_rhs", "h"}. No boundary projection and no dt step.    Compose with :class:PeriodicRhs2d, :class:OutflowAffineLearnedRhs2d, or a custom projector,
-    then apply your integrator (explicit Euler `u + dt*rhs, RK, etc.).    """
 
     def __init__(
         self,
@@ -1204,7 +1355,7 @@ class PeriodicRhs2d(nn.Module):
 
 
 class OutflowAffineLearnedRhs2d(nn.Module):
-    """Learned west/east/south/north scalars → affine correction of ``tilde_rhs`` (see ``affine_rhs_outflow_2d``)."""
+    """Learned west/east/south/north scalars -> affine correction of ``tilde_rhs`` (see ``affine_rhs_outflow_2d``)."""
 
     def __init__(self, out_channels: int, width: int, dx: float, dy: float):
         super().__init__()
@@ -1303,7 +1454,7 @@ class HybridDtStep1d(nn.Module):
     :class:`OutflowAffineLearnedQ1d` projects to ``rhs``, then explicit Euler ``u + dt * rhs``.
 
     The backbone head is shared with the flux path; only the one-step map and training target
-    differ (see trainers: ``u^{n+1} ≈ u^n + dt * rhs`` vs ``u^{n+1} ≈ u^n - q``).
+    differ (see trainers: ``u^{n+1} ~= u^n + dt * rhs`` vs ``u^{n+1} ~= u^n - q``).
     """
 
     def __init__(
@@ -1386,6 +1537,38 @@ class HybridDtStep1d(nn.Module):
             if k in proj:
                 aux[k] = proj[k]
         return u_next, aux
+
+
+class HybridDtStep1dLocalWidth(HybridDtStep1d):
+    """Parallel dt-step LGNO using :class:`HybridBackbone1dLocalWidth`."""
+
+    def __init__(
+        self,
+        width: int = 64,
+        n_layers: int = 4,
+        modes: int = 16,
+        mr_kernel: int = 5,
+        n_cons: int = 1,
+        bc: str = "periodic",
+        dx: float = 1.0,
+        spectral_pad: int = 4,
+        *,
+        local_width: int | None = None,
+        zero_mean_rhs: bool = True,
+        project_outflow_rhs: bool = True,
+        rhs_projector: nn.Module | None = None,
+    ):
+        backbone = HybridBackbone1dLocalWidth(
+            width=width, local_width=local_width, n_layers=n_layers, modes=modes,
+            mr_kernel=mr_kernel, n_cons=n_cons, bc=bc, spectral_pad=spectral_pad,
+        )
+        super().__init__(
+            width=width, n_layers=n_layers, modes=modes, mr_kernel=mr_kernel,
+            n_cons=n_cons, bc=bc, dx=dx, spectral_pad=spectral_pad,
+            zero_mean_rhs=zero_mean_rhs, project_outflow_rhs=project_outflow_rhs,
+            backbone=backbone, rhs_projector=rhs_projector,
+        )
+        self.local_width = self.backbone.local_width
 
 
 class HybridDtStep2d(nn.Module):
@@ -1540,6 +1723,8 @@ class FNODtStep2d(nn.Module):
         padding: int = 4,
         *,
         zero_mean_rhs: bool = True,
+        padding_mode: str = "zero",
+        outflow_ctx_width: int = 14,
     ):
         super().__init__()
         self.in_channels = in_channels
@@ -1555,6 +1740,8 @@ class FNODtStep2d(nn.Module):
             padding=padding,
             in_channel=in_channels,
             out_channel=out_channels,
+            padding_mode=padding_mode,
+            outflow_ctx_width=outflow_ctx_width,
         )
 
     def forward(self, u: torch.Tensor, dt: torch.Tensor) -> torch.Tensor:
