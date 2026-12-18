@@ -32,7 +32,7 @@ from common_pri import (
 from eval_periodic_neural import DEFAULT_WENO_CACHE_DIR, load_reference_frames, rollout_weno_cached
 from pri_contour_presets import LEGACY_PRI_RIEMANN_IDS, legacy_pri_contour_limits
 
-DEFAULT_HYBRID_CKPT = "checkpoints/euler2d_hybrid_pri_outflow_1e-2_dt_hf_fix_backup1.pt"
+DEFAULT_HYBRID_CKPT = "checkpoints/euler2d_hybrid_pri_outflow_1e-2_dt_hf_fix_1e-3.pt"
 DEFAULT_FNO_CKPT = "checkpoints/euler2d_fno_pri_dt_24_hf_fix_1e-3.pt"
 WENO_DEMO_SIZE = 512
 
